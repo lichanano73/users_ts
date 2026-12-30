@@ -1,116 +1,191 @@
-import { Request, Response } from 'express';
+import type { Request, Response, NextFunction } from 'express';
 import UserModel from '../models/users.model';
-import { OmitSensitiveInfoUser } from '../types';
-
+import type { OmitSensitiveInfoUser } from '../types';
+import { HttpError } from '../utils/HttpError';
 import bcrypt from 'bcrypt';
+import { z } from 'zod';
 import { UserSchema } from '../validators/user.validator';
 
-export const getAllUsers = async (req: Request, res: Response) => {
+const UpdateUserSchema = UserSchema.partial().omit({
+  email: true,
+  password: true,
+  type: true
+});
+
+const PaginationSchema = z.object({
+  page: z.coerce.number().int().min(1).default(1),
+  limit: z.coerce.number().int().min(1).max(100).default(10),
+  email: z.string().default('')
+});
+
+/* 2.1 GET ALL USERS */
+
+export const getAllUsers = async (
+  req: Request,
+  res: Response,
+  next: NextFunction
+): Promise<void> => {
   try {
+    const parsed = PaginationSchema.safeParse(req.query);
 
-    // Pagination and filters 
-    const { page = 1, limit = 10, email = "" } = req.query;
-    const offset = (Number(page) - 1) * Number(limit);
+    if (!parsed.success) {
+      throw new HttpError(400, 'Parámetros de paginación inválidos');
+    }
 
-    const whereClause = email ? { email: email } : {};
+    const { page, limit, email } = parsed.data;
+    const offset = (page - 1) * limit;
+
+    const whereClause = email !== '' ? { email } : {};
 
     const users = await UserModel.findAll({
-      where:      whereClause,
-      attributes: ['id', 'first_name', 'email', 'avatar', 'birth'],
-      limit:      Number(limit),
-      offset:     offset,
+      where: whereClause,
+      attributes: ['id', 'first_name', 'email', 'avatar', 'birth', 'active'],
+      limit,
+      offset
     });
 
-    return res.status(200).json(users);
-
-  } catch (error: any) {
-    const status = error.status || 500
-    return res.status(status).json({ error: error || 'Error interno' })
+    res.status(200).json(users);
+  } catch (error: unknown) {
+    next(error);
   }
 };
 
-export const addUser = async (req: Request, res: Response) => {
-  try {
+/* 2.2 ADD USER */
 
-    // Validar esquema
+export const addUser = async (
+  req: Request,
+  res: Response,
+  next: NextFunction
+): Promise<void> => {
+  try {
     const validator = UserSchema.safeParse(req.body);
 
-    if (!validator.success) throw {
-      message: 'Ocurrió un error al validar el esquema',
-      details: validator.error.errors,
+    if (!validator.success) {
+      throw new HttpError(400, 'Datos del usuario inválidos');
     }
 
     const userData = validator.data;
-    
-    const existing = await UserModel.findOne({ where: { email: userData.email } });
-    if (existing) throw { status: 409, message: 'El email ya está registrado' };
 
-    //Hash -> Add -> Return
+    const existing = await UserModel.findOne({
+      where: { email: userData.email }
+    });
+
+    if (existing !== null) {
+      throw new HttpError(409, 'El email ya está registrado');
+    }
+
     const hashedPassword = await bcrypt.hash(userData.password, 10);
+
     const result = await UserModel.create({
       ...userData,
-      password: hashedPassword,
-    })
-    
-    const { password, ...nw_user } = result.toJSON();
-    const result_user: OmitSensitiveInfoUser = nw_user;
-        
-    return res.status(201).json(result_user);
+      password: hashedPassword
+    });
 
-  } catch (error: any) {
-    const status = error.status || 500
-    return res.status(status).json({ error: error || 'Error interno' })
+    const { password: _password, ...newUser } = result.toJSON();
+    const resultUser: OmitSensitiveInfoUser = newUser;
+
+    res.status(201).json(resultUser);
+  } catch (error: unknown) {
+    next(error);
   }
 };
 
-/* ============================
-   UPDATE USER: PUT /users/:id
-   ============================ */
-const UpdateUserSchema = UserSchema.partial(); // todos opcionales
+/* 2.3 UPDATE USER */
 
-export const updateUser = async (req: Request, res: Response) => {
+export const updateUser = async (
+  req: Request,
+  res: Response,
+  next: NextFunction
+): Promise<void> => {
   try {
     const id = Number(req.params.id);
-    if (Number.isNaN(id)) return res.status(400).json({ error: 'ID inválido' });
 
-    // Validación (parcial)
-    const parsed = UpdateUserSchema.safeParse(req.body);
-    if (!parsed.success) {
-      return res.status(400).json({
-        message: 'Ocurrió un error al validar el esquema',
-        details: parsed.error.errors,
-      });
+    if (!Number.isSafeInteger(id) || id <= 0) {
+      throw new HttpError(400, 'ID inválido');
     }
 
-    const userData = parsed.data;    
+    const parsed = UpdateUserSchema.safeParse(req.body);
 
-    // - Admin:    puede actualizar a cualquiera.
-    // - No admin: solo puede actualizarse a sí mismo.
-    if (res.locals.user.type !== 'admin' && res.locals.user.id !== id) {
-      return res.status(403).json({ error: 'No tienes permiso para actualizar este usuario' });
+    if (!parsed.success) {
+      throw new HttpError(400, 'Datos de actualización inválidos');
+    }
+
+    const authUser: unknown = res.locals.user;
+
+    if (
+      typeof authUser !== 'object' ||
+      authUser === null ||
+      !('id' in authUser) ||
+      !('type' in authUser) ||
+      typeof authUser.id !== 'number' ||
+      typeof authUser.type !== 'string'
+    ) {
+      throw new HttpError(401, 'Usuario no autenticado');
+    }
+
+    if (authUser.type !== 'admin' && authUser.id !== id) {
+      throw new HttpError(
+        403,
+        'No tienes permiso para actualizar este usuario'
+      );
     }
 
     const user = await UserModel.findByPk(id);
-    if (!user) return res.status(404).json({ error: 'Usuario no encontrado' });
 
-    // No permitir cambiar id explícitamente si llegara en el body
-    // @ts-ignore
-    if ('id' in userData)       delete userData.id;
-    if ('email' in userData)    delete userData.email;
-    if ('password' in userData) delete userData.password;
-    if ('type' in userData)     delete userData.type;
+    if (user === null) {
+      throw new HttpError(404, 'Usuario no encontrado');
+    }
 
-    await user.update(userData);
+    await user.update(parsed.data);
 
-    const { password, ...clean } = user.toJSON();
-    const result_user: OmitSensitiveInfoUser = clean;
+    const { password: _password, ...clean } = user.toJSON();
+    const resultUser: OmitSensitiveInfoUser = clean;
 
-    return res.status(200).json(result_user);
+    res.status(200).json(resultUser);
+  } catch (error: unknown) {
+    next(error);
+  }
+};
 
-  } catch (error: any) {
+/* 2.4 DELETE USER (baja lógica) */
 
-    const status = error.status || 500;
-    return res.status(status).json({ error: error || 'Error interno' });
-    
+export const deleteUser = async (
+  req: Request,
+  res: Response,
+  next: NextFunction
+): Promise<void> => {
+  try {
+    const id = Number(req.params.id);
+
+    if (!Number.isSafeInteger(id) || id <= 0) {
+      throw new HttpError(400, 'ID inválido');
+    }
+
+    const authUser: unknown = res.locals.user;
+
+    if (
+      typeof authUser === 'object' &&
+      authUser !== null &&
+      'id' in authUser &&
+      authUser.id === id
+    ) {
+      throw new HttpError(400, 'No puedes darte de baja a ti mismo');
+    }
+
+    const user = await UserModel.findByPk(id);
+
+    if (user === null) {
+      throw new HttpError(404, 'Usuario no encontrado');
+    }
+
+    if (user.get('active') === false) {
+      throw new HttpError(409, 'El usuario ya está dado de baja');
+    }
+
+    await user.update({ active: false });
+
+    res.status(200).json({ mensaje: 'Usuario dado de baja', id });
+  } catch (error: unknown) {
+    next(error);
   }
 };

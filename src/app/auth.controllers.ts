@@ -1,93 +1,133 @@
-import { Request, Response } from "express"
-import UserModel from "../models/users.model"
-import { LoginSchema } from "../validators/auth.validator"
-import { NonSensitiveInfoUserShema } from "../validators/user.validator"
-
+import type { Request, Response, NextFunction } from 'express';
+import UserModel from '../models/users.model';
+import { LoginSchema } from '../validators/auth.validator';
+import { NonSensitiveInfoUserShema } from '../validators/user.validator';
+import { HttpError } from '../utils/HttpError';
 import config from '../config/config';
-import bcrypt from "bcrypt"
-import jwt from "jsonwebtoken"
+import bcrypt from 'bcrypt';
+import jwt, { type JwtPayload } from 'jsonwebtoken';
 
 /* 1.1 Login */
 
-export const login = async (req: Request, res: Response) => {
-  console.log('--- login ---')
-
+export const login = async (
+  req: Request,
+  res: Response,
+  next: NextFunction
+): Promise<void> => {
   try {
+    const validator = LoginSchema.safeParse(req.body);
 
-    const  validator = LoginSchema.safeParse(req.body)
-
-    if (!validator.success) throw {
-      message: 'Ocurrió un error al validar el esquema',
-      details: validator.error.errors,
-    }  
-
-    const loginData = validator.data;
-    
-    const myUser = await UserModel.findOne({ where: { email: loginData.email }});
-    if (!myUser) throw { status: 404, message: 'Usuario no encontrado' }    
-    if (myUser.dataValues.email_confirmado == false) throw { 
-      status:  400, 
-      message: 'Error en confirmación de email. Revise su casilla o solicite recuperación de cuenta.' 
+    if (!validator.success) {
+      throw new HttpError(400, 'Datos de inicio de sesión inválidos');
     }
 
-    const user_result = myUser.dataValues
+    const loginData = validator.data;
 
-    const match = await bcrypt.compare(loginData.password, user_result.password)
-    if(!match) throw { status: 401, message: 'Password incorrecto' }
-
-    const result_user = NonSensitiveInfoUserShema.safeParse(user_result);
-    if (!result_user.success) throw {
-      status: 500,
-      message: 'Ocurrió un error al validar el esquema',
-      details: result_user.error.errors,
-    }  
-    
-    const token_generate = jwt.sign({ id: user_result.id, email: user_result.email, type: user_result.type }, config.jwt_secret, { expiresIn: '24h' })
-
-    return res.status(200).json({
-      usuario: result_user.data,
-      token:   token_generate,
+    const myUser = await UserModel.findOne({
+      where: { email: loginData.email }
     });
 
-  } catch (error: any) {
-    const status = error.status || 500
-    return res.status(status).json({ error: error || 'Error interno' })
-  }
-}
+    if (myUser === null) {
+      throw new HttpError(401, 'Credenciales incorrectas');
+    }
 
+    const userResult = myUser.dataValues;
+
+    const match = await bcrypt.compare(
+      loginData.password,
+      userResult.password
+    );
+
+    if (!match) {
+      throw new HttpError(401, 'Credenciales incorrectas');
+    }
+
+    if (userResult.active === false) {
+      throw new HttpError(403, 'El usuario está dado de baja');
+    }
+
+    if (userResult.email_confirmado === false) {
+      throw new HttpError(
+        403,
+        'Debe confirmar su dirección de correo electrónico'
+      );
+    }
+
+    const resultUser = NonSensitiveInfoUserShema.safeParse(userResult);
+
+    if (!resultUser.success) {
+      throw new HttpError(500, 'Error al validar los datos del usuario');
+    }
+
+    const tokenGenerate = jwt.sign(
+      {
+        id: userResult.id,
+        email: userResult.email,
+        type: userResult.type
+      },
+      config.jwt_secret,
+      { expiresIn: '24h' }
+    );
+
+    res.status(200).json({
+      usuario: resultUser.data,
+      token: tokenGenerate
+    });
+  } catch (error: unknown) {
+    next(error);
+  }
+};
 
 /* 1.2 Verify Token */
-export const verifyToken = async (req: Request, res: Response) => {
-  console.log('--- verifyToken ---')
 
+export const verifyToken = async (
+  req: Request,
+  res: Response,
+  next: NextFunction
+): Promise<void> => {
   try {
+    const authHeader = req.headers.authorization;
 
-    const authHeader = req.headers.authorization
-    if (!authHeader?.startsWith('Bearer ')) throw { status: 401, message: 'Token no proporcionado' }
+    if (authHeader === undefined || !authHeader.startsWith('Bearer ')) {
+      throw new HttpError(401, 'Token no proporcionado');
+    }
 
-    const token   = authHeader.split(' ')[1]
-    const decoded = jwt.verify(token, config.jwt_secret as string) as { id: number }
+    const token = authHeader.slice(7);
 
-    console.log('decoded', decoded)
-    if (!decoded.id) throw { status: 401, message: 'Token inválido' }
+    let decoded: string | JwtPayload;
 
-    const myUser = await UserModel.findOne({ where: { id: decoded.id } })
-    if (!myUser) throw { status: 500, message: 'Usuario no encontrado' } 
+    try {
+      decoded = jwt.verify(token, config.jwt_secret);
+    } catch {
+      throw new HttpError(401, 'Token inválido o expirado');
+    }
 
-    const user_result = myUser.dataValues
-    const result_user = NonSensitiveInfoUserShema.safeParse(user_result);
-    
-    if (!result_user.success) throw {
-      status: 500,
-      message: 'Ocurrió un error al validar el esquema',
-      details: result_user.error.errors,
-    }  
+    if (
+      typeof decoded === 'string' ||
+      typeof decoded.id !== 'number' ||
+      !Number.isSafeInteger(decoded.id) ||
+      decoded.id <= 0
+    ) {
+      throw new HttpError(401, 'Token inválido');
+    }
 
-    return res.status(200).json(result_user.data);
+    const myUser = await UserModel.findOne({
+      where: { id: decoded.id }
+    });
 
-  } catch (error: any) {
-    const status = error.status || 500
-    return res.status(status).json({ error: error || 'Error interno' })
+    if (myUser === null || myUser.dataValues.active === false) {
+      throw new HttpError(401, 'Token inválido');
+    }
+
+    const userResult = myUser.dataValues;
+    const resultUser = NonSensitiveInfoUserShema.safeParse(userResult);
+
+    if (!resultUser.success) {
+      throw new HttpError(500, 'Error al validar los datos del usuario');
+    }
+
+    res.status(200).json(resultUser.data);
+  } catch (error: unknown) {
+    next(error);
   }
-  
-}
+};

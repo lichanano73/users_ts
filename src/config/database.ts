@@ -8,17 +8,18 @@ const sequelize = new Sequelize(
   {
     host: config.db.host,
     port: config.db.port,
-    dialect: 'mysql', 
-    logging: false,
+    dialect: 'mysql',
+    logging: false
   }
 );
 
-export const connectDB = async () => {
+export const connectDB = async (): Promise<void> => {
   try {
     await sequelize.authenticate();
     console.log('✅ Conexión a la base de datos establecida correctamente.');
-  } catch (err: any) {
-    console.error('❌ Error al conectar con la base de datos:', err.message);
+  } catch (error: unknown) {
+    console.error('❌ Error al conectar con la base de datos:', error);
+    throw error;
   }
 };
 
